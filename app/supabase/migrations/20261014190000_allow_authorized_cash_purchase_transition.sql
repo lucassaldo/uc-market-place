@@ -146,3 +146,9 @@ begin
   return new;
 end;
 $function$;
+
+drop trigger if exists purchases_status_update_guard on public.purchases;
+create trigger purchases_status_update_guard
+  before update on public.purchases
+  for each row
+  execute function public.enforce_purchase_status_update();

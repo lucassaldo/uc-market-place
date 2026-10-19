@@ -1,25 +1,27 @@
 begin;
 
-select plan(23);
-
-create trigger purchase_transition_regression_enforce_status
-  before update on public.purchases
-  for each row
-  execute function public.enforce_purchase_status_update();
+select plan(25);
 
 grant select, update on public.purchases to authenticated;
+create policy purchase_transition_security_test_update
+  on public.purchases
+  for update
+  to authenticated
+  using (true)
+  with check (true);
 
 select ok(
-  (
-    select count(*) = 2
-    from pg_trigger
-    where tgrelid = 'public.purchases'::regclass
-      and not tgisinternal
-      and tgfoid in (
-        'public.enforce_purchase_status_update()'::regprocedure,
-        'public.guard_purchase_state_changes()'::regprocedure
-      )
-  ),
+  (select count(*) = 1
+   from pg_trigger
+   where tgrelid = 'public.purchases'::regclass
+     and not tgisinternal
+     and tgfoid = 'public.enforce_purchase_status_update()'::regprocedure)
+  and
+  (select count(*) = 1
+   from pg_trigger
+   where tgrelid = 'public.purchases'::regclass
+     and not tgisinternal
+     and tgfoid = 'public.guard_purchase_state_changes()'::regprocedure),
   'Both purchase status and state-guard triggers are attached during regression tests'
 );
 
@@ -275,6 +277,59 @@ select is(
   )),
   'accepted',
   'A rejected cash-choice request leaves the online purchase accepted'
+);
+
+select set_config(
+  'request.jwt.claim.sub',
+  (select id::text from purchase_transition_users where user_type = 'other_buyer'),
+  true
+);
+select set_config(
+  'request.jwt.claims',
+  jsonb_build_object(
+    'sub', (select id from purchase_transition_users where user_type = 'other_buyer'),
+    'role', 'authenticated'
+  )::text,
+  true
+);
+
+set local role authenticated;
+select throws_ok(
+  format(
+    $query$
+      update public.purchases
+      set price = '$999',
+          stripe_checkout_session_id = 'cs_transition_test_attacker'
+      where id = %L
+    $query$,
+    (select purchase_id from purchase_transition_purchases where case_name = 'checkout-active')
+  ),
+  '42501',
+  'Purchase state can only be changed by an approved marketplace action',
+  'A different authenticated user cannot alter purchase or Stripe checkout metadata'
+);
+reset role;
+
+select is(
+  (select stripe_checkout_session_id from public.purchases where id = (
+    select purchase_id from purchase_transition_purchases where case_name = 'checkout-active'
+  )),
+  'cs_transition_test_active',
+  'A rejected third-party update preserves the active Checkout session'
+);
+
+select set_config(
+  'request.jwt.claim.sub',
+  (select id::text from purchase_transition_users where user_type = 'buyer'),
+  true
+);
+select set_config(
+  'request.jwt.claims',
+  jsonb_build_object(
+    'sub', (select id from purchase_transition_users where user_type = 'buyer'),
+    'role', 'authenticated'
+  )::text,
+  true
 );
 
 select throws_ok(
