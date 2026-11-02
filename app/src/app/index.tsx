@@ -21,6 +21,7 @@ import type { User } from "@supabase/supabase-js";
 import * as ImagePicker from "expo-image-picker";
 import Head from "expo-router/head";
 import { supabase } from "@/lib/supabase";
+import { normalizeListingPrice } from "@/lib/listing-price";
 
 type Listing = {
   id?: string | number;
@@ -112,7 +113,7 @@ const fetchSellerProfiles = async (sellerIds: string[]) => {
 
 const attachSellerProfiles = async <T extends { listing?: Listing | Listing[] | null },>(
   records: T[],
-): Promise<Array<Omit<T, "listing"> & { listing?: Listing | null }>> => {
+): Promise<(Omit<T, "listing"> & { listing?: Listing | null })[]> => {
   const sellerIds = Array.from(
     new Set(records.map((record) => {
       const listing = Array.isArray(record.listing) ? record.listing[0] : record.listing;
@@ -228,6 +229,9 @@ export default function HomeScreen() {
   const [loggedIn, setLoggedIn] = useState(false);
   const [authUser, setAuthUser] = useState<User | null>(null);
   const [profile, setProfile] = useState<Profile | null>(null);
+  const [showEditProfile, setShowEditProfile] = useState(false);
+  const [profileNameDraft, setProfileNameDraft] = useState("");
+  const [profileSaving, setProfileSaving] = useState(false);
   const [isSignUp, setIsSignUp] = useState(false);
 
   const [name, setName] = useState("");
@@ -284,6 +288,7 @@ const [marketSection, setMarketSection] = useState<
  const [checkoutError, setCheckoutError] = useState<{ purchaseId: string; message: string } | null>(null);
  const checkoutInFlight = useRef(new Set<string>());
  const cashPurchaseInFlight = useRef(new Set<string>());
+ const cashConfirmationInFlight = useRef(new Set<string>());
  const [cashPurchaseFeedback, setCashPurchaseFeedback] = useState<{
    purchaseId: string;
    type: "success" | "error";
@@ -306,6 +311,9 @@ const [marketSection, setMarketSection] = useState<
  const accountSessionVersion = useRef(0);
  const resetAccountState = useCallback(() => {
    setProfile(null);
+   setShowEditProfile(false);
+   setProfileNameDraft("");
+   setProfileSaving(false);
    setListings([]);
    setFavorites(new Set());
    setFavoriteLoadingIds(new Set());
@@ -350,7 +358,7 @@ const [marketSection, setMarketSection] = useState<
    setListingError("");
    setMyMarketError("");
    setPurchaseError("");
- }, []);
+ }, [setModerationTarget, setShowMyMarket, setShowConversations]);
 useEffect(() => {
  let active = true;
  const applySession = (session: Awaited<ReturnType<typeof supabase.auth.getSession>>["data"]["session"]) => {
@@ -393,22 +401,25 @@ useEffect(() => {
      .eq("id", authUser.id)
      .maybeSingle();
    if (!isActive()) return;
-   if (!profileError && !existingProfile) {
-     await supabase.from("profiles").upsert({
+   if (profileError) throw profileError;
+   if (!existingProfile) {
+     const { error: createProfileError } = await supabase.from("profiles").upsert({
        id: authUser.id,
         full_name: authUser.user_metadata.full_name || null,
         email: authUser.email || null,
         avatar_url: null,
         role: "student",
       });
+      if (createProfileError) throw createProfileError;
       if (!isActive()) return;
     }
-    const { data: currentProfile } = await supabase
+    const { data: currentProfile, error: currentProfileError } = await supabase
       .from("profiles")
       .select("id,full_name,email,avatar_url,role")
       .eq("id", authUser.id)
       .maybeSingle();
     if (!isActive()) return;
+    if (currentProfileError) throw currentProfileError;
     setProfile((currentProfile as Profile | null) ?? null);
     setLoadingListings(true);
     setListingError("");
@@ -467,7 +478,14 @@ useEffect(() => {
     }
     if (isActive()) setLoadingListings(false);
   };
-  void ensureProfileAndLoad();
+  void ensureProfileAndLoad().catch((error) => {
+    if (!isActive()) return;
+    const message = error instanceof Error ? error.message : "Unable to load your profile.";
+    console.error("Unable to load authenticated user data:", error);
+    setListingError(message);
+    setLoadingListings(false);
+    Alert.alert("Unable to load your account", message);
+  });
   return () => {
     active = false;
   };
@@ -935,10 +953,20 @@ const toggleFavorite = async (listing: Listing) => {
     }
   };
 
-  const updateListingStatus = async (listing: Listing, status: "Available" | "Pending" | "Sold") => {
-    const { error } = await supabase.from("listings").update({ status }).eq("id", listing.id).eq("seller_id", authUser?.id);
+  const updateListingStatus = async (listing: Listing, status: "Available" | "Pending") => {
+    const { data, error } = await supabase
+      .from("listings")
+      .update({ status })
+      .eq("id", listing.id)
+      .eq("seller_id", authUser?.id)
+      .select("id")
+      .maybeSingle();
     if (error) {
       Alert.alert("Unable to update status", error.message);
+      return;
+    }
+    if (!data) {
+      Alert.alert("Unable to update status", "The listing was not found or you no longer have permission to change it.");
       return;
     }
     setListings((current) => current.map((item) => item.id === listing.id ? { ...item, status } : item));
@@ -1001,6 +1029,11 @@ const toggleFavorite = async (listing: Listing) => {
       Alert.alert("Missing information", "Enter a title and price before saving.");
       return;
     }
+    const normalizedPrice = normalizeListingPrice(editPrice);
+    if (!normalizedPrice) {
+      Alert.alert("Invalid price", "Enter a positive price with no more than two decimal places.");
+      return;
+    }
     setEditLoading(true);
     try {
       const { data: userData, error: userError } = await supabase.auth.getUser();
@@ -1014,7 +1047,7 @@ const toggleFavorite = async (listing: Listing) => {
         .from("listings")
         .update({
           title: editTitle.trim(),
-          price: "$" + editPrice.trim().replace(/^\$/, ""),
+          price: normalizedPrice,
           description: editDescription.trim(),
           category: editCategory,
           status: editStatus,
@@ -1063,12 +1096,15 @@ const toggleFavorite = async (listing: Listing) => {
         setDeleteTarget(null);
         return;
       }
-      const { error: deleteError } = await supabase
+      const { data: deletedListing, error: deleteError } = await supabase
         .from("listings")
         .delete()
         .eq("id", listing.id)
-        .eq("seller_id", userData.user.id);
+        .eq("seller_id", userData.user.id)
+        .select("id")
+        .maybeSingle();
       if (deleteError) throw deleteError;
+      if (!deletedListing) throw new Error("The listing was not found or you no longer have permission to delete it.");
 
       const storagePaths = listingImages(listing)
         .map((value) => value.replace(/^https?:\/\/[^/]+\/storage\/v1\/object\/public\/listing-images\//, "").replace(/^listing-images\//, "").replace(/^\/+/, ""))
@@ -1180,6 +1216,8 @@ const toggleFavorite = async (listing: Listing) => {
 
   const confirmCashPurchase = async (purchase: Purchase) => {
     if (!authUser || purchase.seller_id !== authUser.id || purchase.status !== "cash_pending") return;
+    if (cashConfirmationInFlight.current.has(purchase.id)) return;
+    cashConfirmationInFlight.current.add(purchase.id);
     const sessionVersion = accountSessionVersion.current;
     const isCurrentSession = () =>
       sessionVersion === accountSessionVersion.current &&
@@ -1191,9 +1229,29 @@ const toggleFavorite = async (listing: Listing) => {
       });
       if (!isCurrentSession()) return;
       if (error) throw error;
-      await refreshMyPurchases(authUser.id);
-      if (!isCurrentSession()) return;
-      await refreshListings();
+      const completePurchase = (current: Purchase[]) => current.map((item) =>
+        item.id === purchase.id
+          ? { ...item, status: "completed", payment_method: "cash" as const }
+          : item
+      );
+      setPurchases(completePurchase);
+      setIncomingPurchases(completePurchase);
+      setListings((current) => current.map((listing) =>
+        listing.id === purchase.listing_id ? { ...listing, status: "Sold" } : listing
+      ));
+      try {
+        await refreshMyPurchases(authUser.id);
+        if (!isCurrentSession()) return;
+        await refreshListings();
+      } catch (refreshError) {
+        console.error("Cash payment confirmed, but marketplace data could not refresh:", refreshError);
+        if (isCurrentSession()) {
+          Alert.alert(
+            "Cash payment confirmed",
+            "The seller confirmed receipt. Your purchase is complete, but the latest status could not be refreshed.",
+          );
+        }
+      }
     } catch (error) {
       if (!isCurrentSession()) return;
       Alert.alert(
@@ -1201,6 +1259,7 @@ const toggleFavorite = async (listing: Listing) => {
         error instanceof Error ? error.message : "Please try again.",
       );
     } finally {
+      cashConfirmationInFlight.current.delete(purchase.id);
       if (isCurrentSession()) setPurchaseActionLoading(null);
     }
   };
@@ -1411,18 +1470,11 @@ const toggleFavorite = async (listing: Listing) => {
         Alert.alert("Authentication failed", message);
         return;
       }
-      if (isSignUp && result.data.user) {
-        const { error } = await supabase.from("profiles").upsert({
-          id: result.data.user.id,
-          full_name: name.trim(),
-          email: result.data.user.email ?? null,
-          avatar_url: null,
-          role: "student",
-        });
-        if (error) {
-          setAuthError(error.message);
-          Alert.alert("Profile setup failed", error.message);
-        }
+      if (isSignUp && result.data.user && !result.data.session) {
+        Alert.alert(
+          "Check your email",
+          "Your account was created. Confirm your email, then sign in to finish setting up your profile.",
+        );
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : "Unable to contact Supabase.";
@@ -1567,11 +1619,54 @@ const toggleFavorite = async (listing: Listing) => {
   };
 
   const signOut = async () => {
-    await supabase.auth.signOut();
-    setListings([]);
-    setSelectedListing(null);
-    setProfile(null);
-    setPurchaseRequestIds(new Set());
+    try {
+      const { error } = await supabase.auth.signOut();
+      if (error) throw error;
+    } catch (error) {
+      console.error("Unable to sign out:", error);
+      Alert.alert("Unable to log out", "Your session could not be closed. Please try again.");
+    }
+  };
+
+  const saveProfileName = async () => {
+    if (profileSaving || !authUser) return;
+    const fullName = profileNameDraft.trim();
+    if (!fullName) {
+      Alert.alert("Name required", "Enter your name before saving your profile.");
+      return;
+    }
+
+    const sessionVersion = accountSessionVersion.current;
+    setProfileSaving(true);
+    try {
+      const { data, error } = await supabase
+        .from("profiles")
+        .update({ full_name: fullName, updated_at: new Date().toISOString() })
+        .eq("id", authUser.id)
+        .select("id,full_name,email,avatar_url,role")
+        .single();
+      if (error) throw error;
+      if (
+        sessionVersion !== accountSessionVersion.current ||
+        previousAuthUserId.current !== authUser.id
+      ) return;
+
+      setProfile(data as Profile);
+      setListings((current) => current.map((listing) =>
+        listing.seller_id === authUser.id ? { ...listing, seller: fullName } : listing
+      ));
+      setShowEditProfile(false);
+      Alert.alert("Profile updated", "Your name was saved.");
+    } catch (error) {
+      if (
+        sessionVersion !== accountSessionVersion.current ||
+        previousAuthUserId.current !== authUser.id
+      ) return;
+      const message = error instanceof Error ? error.message : "Unable to update your profile.";
+      Alert.alert("Unable to update profile", message);
+    } finally {
+      if (sessionVersion === accountSessionVersion.current) setProfileSaving(false);
+    }
   };
 
   const uploadListingImages = async (userId: string) => {
@@ -1602,6 +1697,13 @@ const toggleFavorite = async (listing: Listing) => {
       Alert.alert("Missing information", message);
       return;
     }
+    const normalizedPrice = normalizeListingPrice(itemPrice);
+    if (!normalizedPrice) {
+      const message = "Enter a positive price with no more than two decimal places.";
+      setPublishError(message);
+      Alert.alert("Invalid price", message);
+      return;
+    }
 
     setPublishLoading(true);
     try {
@@ -1612,6 +1714,7 @@ const toggleFavorite = async (listing: Listing) => {
 
       const imagePaths = await uploadListingImages(userData.user.id);
       const profile = await supabase.from("profiles").select("full_name").eq("id", userData.user.id).maybeSingle();
+      if (profile.error) throw profile.error;
       const sellerNameValue = profile.data?.full_name?.trim() || "Seller";
 
       const { error } = await supabase.from("listings").insert({
@@ -1620,7 +1723,7 @@ const toggleFavorite = async (listing: Listing) => {
         category: itemCategory,
         seller_id: userData.user.id,
         seller: sellerNameValue,
-        price: "$" + itemPrice.trim(),
+        price: normalizedPrice,
         status: listingStatus,
         image: imagePaths[0] || null,
         image_url: imagePaths[0] || null,
@@ -1786,6 +1889,15 @@ const toggleFavorite = async (listing: Listing) => {
           </View>
           <TouchableOpacity style={styles.profilePhotoButton} onPress={() => void chooseProfilePhoto()}>
             <Text style={styles.profilePhotoButtonText}>{profile?.avatar_url ? "Change profile photo" : "Add profile photo"}</Text>
+          </TouchableOpacity>
+          <TouchableOpacity
+            style={styles.profilePhotoButton}
+            onPress={() => {
+              setProfileNameDraft(profile?.full_name ?? "");
+              setShowEditProfile(true);
+            }}
+          >
+            <Text style={styles.profilePhotoButtonText}>Edit name</Text>
           </TouchableOpacity>
         </View>
 
@@ -2244,7 +2356,7 @@ const toggleFavorite = async (listing: Listing) => {
                         {selectedListing.status === "Reserved" ? "Reserved until the purchase is completed." : "Sold listings cannot be reopened."}
                       </Text>
                     ) : (
-                      (["Available", "Pending", "Sold"] as const).map((status) => (
+                      (["Available", "Pending"] as const).map((status) => (
                         <TouchableOpacity key={status} style={[styles.statusOption, selectedListing.status === status && styles.statusOptionActive]} onPress={() => void updateListingStatus(selectedListing, status)}>
                           <Text style={selectedListing.status === status ? styles.statusOptionTextActive : styles.statusOptionText}>{status}</Text>
                         </TouchableOpacity>
@@ -2284,7 +2396,7 @@ const toggleFavorite = async (listing: Listing) => {
                 </Text>
               ) : (
                 <View style={styles.editOptionRow}>
-                  {(["Available", "Pending", "Sold"] as const).map((status) => (
+                  {(["Available", "Pending"] as const).map((status) => (
                     <TouchableOpacity key={status} style={[styles.editOption, editStatus === status && styles.editOptionActive]} onPress={() => setEditStatus(status)}>
                       <Text style={editStatus === status ? styles.editOptionTextActive : styles.editOptionText}>{status}</Text>
                     </TouchableOpacity>
@@ -2340,6 +2452,46 @@ const toggleFavorite = async (listing: Listing) => {
         </Modal>
 
         
+      <Modal
+        visible={showEditProfile}
+        transparent
+        animationType="fade"
+        onRequestClose={() => {
+          if (!profileSaving) setShowEditProfile(false);
+        }}
+      >
+        <View style={styles.deleteConfirmBackdrop}>
+          <View style={styles.deleteConfirmCard}>
+            <Text style={styles.deleteConfirmTitle}>Edit your profile</Text>
+            <TextInput
+              accessibilityLabel="Profile name"
+              style={styles.input}
+              placeholder="Full name"
+              value={profileNameDraft}
+              onChangeText={setProfileNameDraft}
+              editable={!profileSaving}
+              maxLength={100}
+            />
+            <View style={styles.deleteConfirmActions}>
+              <TouchableOpacity
+                style={styles.deleteCancelButton}
+                disabled={profileSaving}
+                onPress={() => setShowEditProfile(false)}
+              >
+                <Text style={styles.deleteCancelText}>Cancel</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={styles.deleteConfirmButton}
+                disabled={profileSaving}
+                onPress={() => void saveProfileName()}
+              >
+                <Text style={styles.deleteConfirmText}>{profileSaving ? "Saving..." : "Save"}</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </View>
+      </Modal>
+
       <Modal
         visible={showSellForm}
         animationType="slide"

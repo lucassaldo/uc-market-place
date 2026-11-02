@@ -1,3 +1,6 @@
+import { verifyPaidCheckoutAmount } from "../_shared/online-purchase-validation.ts";
+import { verifyStripeSignature } from "../_shared/stripe-signature.ts";
+
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers":
@@ -27,82 +30,6 @@ function getSupabaseServiceKey() {
   }
 
   return Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
-}
-
-function hex(bytes: Uint8Array) {
-  return Array.from(bytes)
-    .map((b) => b.toString(16).padStart(2, "0"))
-    .join("");
-}
-
-function safeEqual(a: string, b: string) {
-  if (a.length !== b.length) return false;
-
-  let result = 0;
-
-  for (let i = 0; i < a.length; i++) {
-    result |= a.charCodeAt(i) ^ b.charCodeAt(i);
-  }
-
-  return result === 0;
-}
-
-async function verifyStripeSignature(
-  payload: string,
-  signatureHeader: string,
-  webhookSecret: string,
-) {
-  const parts = signatureHeader.split(",");
-
-  const timestamp = parts.find((part) => part.startsWith("t="))
-    ?.slice(2);
-
-  const signatures = parts
-    .filter((part) => part.startsWith("v1="))
-    .map((part) => part.slice(3));
-
-  if (!timestamp || signatures.length === 0) {
-    return false;
-  }
-
-  const timestampNumber = Number(timestamp);
-
-  if (!Number.isFinite(timestampNumber)) {
-    return false;
-  }
-
-  const age = Math.abs(
-    Math.floor(Date.now() / 1000) - timestampNumber,
-  );
-
-  if (age > 300) {
-    return false;
-  }
-
-  const signedPayload = `${timestamp}.${payload}`;
-
-  const key = await crypto.subtle.importKey(
-    "raw",
-    new TextEncoder().encode(webhookSecret),
-    {
-      name: "HMAC",
-      hash: "SHA-256",
-    },
-    false,
-    ["sign"],
-  );
-
-  const digest = await crypto.subtle.sign(
-    "HMAC",
-    key,
-    new TextEncoder().encode(signedPayload),
-  );
-
-  const expected = hex(new Uint8Array(digest));
-
-  return signatures.some((signature) =>
-    safeEqual(signature, expected)
-  );
 }
 
 async function supabaseRpc(
@@ -206,6 +133,16 @@ Deno.serve(async (req) => {
       if (!purchaseId || !listingId || !session?.id) {
         throw new Error("Paid Checkout session is missing purchase metadata");
       }
+
+      await verifyPaidCheckoutAmount(
+        supabaseUrl,
+        serviceKey,
+        String(purchaseId),
+        String(listingId),
+        String(session.id),
+        session.amount_total,
+        session.currency,
+      );
 
       const paymentIntentId = typeof session.payment_intent === "string"
         ? session.payment_intent

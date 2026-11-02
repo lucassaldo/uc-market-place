@@ -1,3 +1,6 @@
+import { priceInCents as priceToCents } from "../_shared/online-purchase-validation.ts";
+import { createCheckoutSessionParams } from "../_shared/stripe-checkout-session.ts";
+
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers":
@@ -327,24 +330,17 @@ Deno.serve(async (req) => {
       );
     }
 
-    const rawPrice = String(purchase.price ?? "")
-      .replace(/^\$\s*/, "")
-      .replace(/,/g, "")
-      .trim();
+    const priceInCents = priceToCents(purchase.price);
+    const listingPriceInCents = priceToCents(listing.price);
 
-    if (!/^\d+(?:\.\d{1,2})?$/.test(rawPrice)) {
+    if (priceInCents === null || listingPriceInCents === null) {
       return json({ error: "Invalid listing price" }, 400);
     }
-    const price = Number(rawPrice);
-
-    if (!Number.isFinite(price) || price <= 0) {
-      return json({ error: "Invalid listing price" }, 400);
-    }
-
-    const priceInCents = Math.round(price * 100);
-
-    if (!Number.isInteger(priceInCents) || priceInCents <= 0) {
-      return json({ error: "Invalid listing price" }, 400);
+    if (priceInCents !== listingPriceInCents) {
+      return json(
+        { error: "The listing price changed after this request. Contact the seller before paying." },
+        409,
+      );
     }
 
 
@@ -410,38 +406,17 @@ Deno.serve(async (req) => {
       return json({ error: "Secure Checkout could not be started. Please try again." }, 409);
     }
 
-    const baseUrl = appUrl.replace(/\/+$/, "");
-    const params = new URLSearchParams();
-    params.set("mode", "payment");
-    params.set("line_items[0][quantity]", "1");
-    params.set("line_items[0][price_data][currency]", "usd");
-    params.set("line_items[0][price_data][unit_amount]", String(priceInCents));
-    params.set(
-      "line_items[0][price_data][product_data][name]",
-      String(listing.title || `UC Market Listing ${listing.id}`),
-    );
-
     // Leave payment_method_types unset so Checkout uses Stripe's configured dynamic methods.
-    if (!isDirectChargeAccount) {
-      params.set(
-        "payment_intent_data[transfer_data][destination]",
-        String(stripeAccountId),
-      );
-    }
-    params.set(
-      "success_url",
-      `${baseUrl}/?payment=success&purchase_id=${encodeURIComponent(String(purchase.id))}&session_id={CHECKOUT_SESSION_ID}`,
-    );
-    params.set(
-      "cancel_url",
-      `${baseUrl}/?payment=cancelled&purchase_id=${encodeURIComponent(String(purchase.id))}`,
-    );
-    params.set("metadata[purchase_id]", String(purchase.id));
-    params.set("metadata[listing_id]", String(listing.id));
-    params.set("metadata[checkout_attempt]", String(claim.attempt));
-    if (isDirectChargeAccount) {
-      params.set("metadata[charge_model]", "direct");
-    }
+    const params = createCheckoutSessionParams({
+      appUrl,
+      purchaseId: purchase.id,
+      listingId: listing.id,
+      listingTitle: String(listing.title || `UC Market Listing ${listing.id}`),
+      priceInCents,
+      checkoutAttempt: claim.attempt,
+      stripeAccountId: String(stripeAccountId),
+      isDirectChargeAccount,
+    });
 
     try {
       session = await stripePost(

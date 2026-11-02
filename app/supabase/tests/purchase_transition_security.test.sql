@@ -1,6 +1,6 @@
 begin;
 
-select plan(25);
+select plan(28);
 
 grant select, update on public.purchases to authenticated;
 create policy purchase_transition_security_test_update
@@ -59,7 +59,8 @@ with new_listings as (
     ('wrong-buyer'),
     ('checkout-active'),
     ('online-completion'),
-    ('unsupported-transition')
+    ('unsupported-transition'),
+    ('seller-direct-sold')
   ) as cases(case_name)
   cross join purchase_transition_users seller
   where seller.user_type = 'seller'
@@ -101,6 +102,7 @@ with new_purchases as (
          '$4',
          'pending'
   from purchase_transition_listings l
+  where l.case_name <> 'seller-direct-sold'
   returning id, listing_id
 )
 insert into purchase_transition_purchases (case_name, purchase_id, listing_id)
@@ -120,6 +122,25 @@ select set_config(
     'role', 'authenticated'
   )::text,
   true
+);
+
+set local role authenticated;
+select throws_ok(
+  $query$
+    update public.listings
+       set status = 'Sold'
+     where title = 'Transition test seller-direct-sold'
+  $query$,
+  '42501',
+  'Listing reservations and completed sales cannot be changed directly',
+  'A seller cannot mark an available listing sold outside an authorized purchase completion'
+);
+reset role;
+
+select is(
+  (select status from public.listings where title = 'Transition test seller-direct-sold'),
+  'Available',
+  'A rejected manual sale leaves the listing available'
 );
 
 select public.respond_to_purchase_request(purchase_id, 'accepted')
@@ -370,6 +391,30 @@ select throws_ok(
   '23514',
   'This cash purchase is not awaiting seller confirmation',
   'The buyer cannot confirm receipt of cash'
+);
+
+select set_config(
+  'request.jwt.claim.sub',
+  (select id::text from purchase_transition_users where user_type = 'other_buyer'),
+  true
+);
+select set_config(
+  'request.jwt.claims',
+  jsonb_build_object(
+    'sub', (select id from purchase_transition_users where user_type = 'other_buyer'),
+    'role', 'authenticated'
+  )::text,
+  true
+);
+
+select throws_ok(
+  format(
+    'select public.confirm_cash_purchase(%L)',
+    (select purchase_id from purchase_transition_purchases where case_name = 'cash-selection')
+  ),
+  '23514',
+  'This cash purchase is not awaiting seller confirmation',
+  'An unrelated participant cannot confirm receipt of cash'
 );
 
 select set_config(
